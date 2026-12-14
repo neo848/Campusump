@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -22,7 +23,8 @@ DHCP_TIMEOUT = 30
 
 
 def command(args, check=True, interactive=False, timeout=35):
-    result = subprocess.run(args, text=True, capture_output=not interactive,
+    result = subprocess.run(args, text=True, stdout=None if interactive else subprocess.PIPE,
+                            stderr=subprocess.PIPE,
                             env={**os.environ, 'LC_ALL': 'C'}, timeout=timeout)
     if check and result.returncode:
         raise RuntimeError((result.stderr or 'Commande refusee ou connexion impossible.').strip())
@@ -35,11 +37,57 @@ def nm(*args, wait=20, **kwargs):
     return command(['nmcli', '--wait', str(wait), *args], **kwargs)
 
 
+def alternate_ap(device, since):
+    """Proposer une borne Campus absente des essais de cette activation."""
+    try:
+        log = command(['journalctl', '-b', '-u', 'wpa_supplicant', '--since', f'@{since}',
+                       '--no-pager', '-o', 'cat', '-g', 'Trying to authenticate with',
+                       '-n', '100'], timeout=4)
+        attempted = {line.split('Trying to authenticate with ', 1)[1].split(' ')[0].upper()
+                     for line in log.stdout.splitlines()
+                     if line.startswith(device + ': ') and 'Trying to authenticate with ' in line
+                     and f"SSID='{SSID}'" in line}
+        if not attempted:
+            return None
+        rows = nm('-t', '-e', 'no', '-f', 'SSID,BSSID,FREQ,SIGNAL,SECURITY',
+                  'device', 'wifi', 'list', 'ifname', device, '--rescan', 'no', wait=4)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    candidates = []
+    for row in rows.stdout.splitlines():
+        match = re.fullmatch(re.escape(SSID) + r':((?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}):(\d+) MHz:(\d+):(.+)', row)
+        if match:
+            bssid, freq, signal_level, security = match.groups()
+            if bssid.upper() not in attempted and '802.1X' in security.split():
+                candidates.append((int(signal_level), freq, bssid))
+    return max(candidates, default=None)
+
+
 def activate(profile, device, ask=False):
     options = ('--ask',) if ask else ()
+    args = (*options, 'connection', 'up', 'uuid', profile, 'ifname', device)
+    missing = 'The Wi-Fi network could not be found'
     try:
-        return nm(*options, 'connection', 'up', 'uuid', profile, 'ifname', device,
-                  wait=ACTIVATION_WAIT, interactive=ask, check=False)
+        since = int(time.time())
+        result = nm(*args, wait=ACTIVATION_WAIT, interactive=ask, check=False)
+        if ask and result.returncode == 4 and missing in (result.stderr or ''):
+            candidate = alternate_ap(device, since)
+            if candidate and not active(device):
+                level, freq, bssid = candidate
+                print(f'Association échouée. Autre borne Campus disponible à {freq} MHz (signal {level}/100).')
+                if input('Essayer cette borne une fois avec le même profil ? [o/N] ').strip().lower() == 'o':
+                    if active(device):
+                        raise RuntimeError('Un profil est redevenu actif. Nouvel essai annulé.')
+                    result = nm(*args, 'ap', bssid, wait=ACTIVATION_WAIT, interactive=True, check=False)
+        if ask and result.returncode and missing in (result.stderr or ''):
+            raise RuntimeError(
+                'Impossible de rejoindre Campus Connecte (ssid-not-found). '
+                'Même si le réseau est visible, la borne peut ne pas répondre à temps. '
+                'Une nouvelle demande de mot de passe ne prouve pas un refus du compte. '
+                'Réessayez près d’une autre borne Campus.')
+        if ask and result.returncode and result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
+        return result
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError('Activation Wi-Fi sans reponse dans le delai imparti. '
                            'Verifiez NetworkManager, le signal et le compte Campus.') from exc
@@ -136,6 +184,28 @@ def profiles():
     return found
 
 
+def check_profile(profile):
+    """Verifier le profil avant toute tentative de changement de reseau."""
+    args = ('connection', 'show', 'uuid', profile)
+    eap = field('802-1x.eap', *args).lower()
+    inner = field('802-1x.phase2-auth', *args).lower()
+    ca = field('802-1x.ca-cert', *args)
+    if eap != 'ttls' or inner != 'pap' or not ca or ca == '--':
+        raise RuntimeError('Profil Campus incomplet (TTLS/PAP et certificat CA requis). '
+                           'Choisissez « Configurer/remplacer le compte » pour recreer le profil.')
+    if ca.startswith('/') and not Path(ca).is_file():
+        raise RuntimeError('Certificat CA du profil introuvable : ' + ca + '. '
+                           'Recreez le profil via « Configurer/remplacer le compte ».')
+    print('Etape 1/3 : profil TTLS/PAP et certificat CA presents.')
+
+
+def candidate_range(zone):
+    prefix = '.'.join(zone['gateway'].split('.')[:2])
+    third = zone['active_octet3_range']
+    fourth = zone['active_octet4_range']
+    return f'{prefix}.{third[0]}.{fourth[0]}–{prefix}.{third[1]}.{fourth[1]}'
+
+
 def configure_account():
     print('Configuration initiale/remplacement du compte avec l\'utilitaire fourni.')
     print('Les anciens profils Campus seront remplaces. Les certificats sont conserves dans la configuration.')
@@ -146,8 +216,9 @@ def configure_account():
 
 
 class Session:
-    def __init__(self, device, original):
+    def __init__(self, device, original, previous=None):
         self.device, self.original = device, original
+        self.previous = original if previous is None else previous
         self.temporary = None
         self.changed = False
         self.clone_name = None
@@ -161,29 +232,34 @@ class Session:
            'connection.autoconnect', 'no')
 
     def try_dhcp(self):
-        print(f'Essai DHCP et DNS automatiques (activation Wi-Fi : {ACTIVATION_WAIT} s maximum, '
+        print(f'Etape 2/3 : association Wi-Fi, authentification et essai DHCP '
+              f'(activation : {ACTIVATION_WAIT} s maximum, '
               f'dont DHCP : {DHCP_TIMEOUT} s)...')
         nm('connection', 'modify', '--temporary', 'uuid', self.temporary,
            'ipv4.method', 'auto', 'ipv4.addresses', '', 'ipv4.gateway', '',
            'ipv4.dns', '', 'ipv4.ignore-auto-dns', 'no', 'ipv4.dhcp-timeout', str(DHCP_TIMEOUT))
         self.changed = True
         result = activate(self.temporary, self.device, ask=True)
-        if preserve(self.device):
+        current = active(self.device)
+        if current == self.temporary and preserve(self.device):
             return True
         state = field('GENERAL.STATE', 'device', 'show', self.device)
         reason = field('GENERAL.REASON', 'device', 'show', self.device)
         # 70/100 : configuration IP / connexion active ; 5/6 : echec de configuration IP.
         # Un timeout seul ne prouve pas que l'authentification a reussi.
-        if state.partition(' ')[0] not in ('70', '100') and reason.partition(' ')[0] not in ('5', '6'):
+        dhcp_error = 'IP configuration could not be reserved' in (result.stderr or '')
+        ip_stage = current == self.temporary and state.partition(' ')[0] in ('70', '100')
+        if not (dhcp_error or ip_stage or reason.partition(' ')[0] in ('5', '6')):
             raise activation_error(result, state, reason)
-        print('DHCP sans connexion utilisable : choix de la zone pour une IP statique.')
+        print('DHCP sans connexion utilisable : choix de la zone pour une IP statique. '
+              'Une coupure Wi-Fi pendant DHCP peut aussi expliquer cet echec.')
         return False
 
     def apply(self, address, zone):
         nm('connection', 'modify', '--temporary', 'uuid', self.temporary,
            'ipv4.method', 'manual', 'ipv4.addresses', f"{address}/{zone['cidr']}",
            'ipv4.gateway', zone['gateway'], 'ipv4.dns', '8.8.8.8,8.8.4.4',
-           'ipv4.ignore-auto-dns', 'yes')
+           'ipv4.ignore-auto-dns', 'yes', 'ipv4.may-fail', 'no', 'ipv4.dad-timeout', '3000')
         self.changed = True  # Avant la commande : meme une activation interrompue exige le nettoyage.
         result = activate(self.temporary, self.device, ask=True)
         if result.returncode:
@@ -200,12 +276,9 @@ class Session:
         try:
             current = active(self.device)
             # Ne pas deconnecter un autre reseau choisi entre-temps par l'utilisateur.
-            if self.changed and current in ('', self.temporary):
-                print('Retour IP DHCP et DNS automatiques...')
-                nm('connection', 'modify', '--temporary', 'uuid', self.original,
-                   'ipv4.method', 'auto', 'ipv4.addresses', '', 'ipv4.gateway', '',
-                   'ipv4.dns', '', 'ipv4.ignore-auto-dns', 'no')
-                result = activate(self.original, self.device)
+            if self.changed and current in ('', self.temporary) and self.previous:
+                print('Retour au profil Wi-Fi precedent...')
+                result = activate(self.previous, self.device)
                 if result.returncode:
                     detail = (f'delai de {ACTIVATION_WAIT} secondes depasse'
                               if result.returncode == 3 else
@@ -222,57 +295,68 @@ class Session:
             raise RuntimeError(' ; '.join(errors))
 
 
-def repair(device, original, dhcp_failed=False, session=None):
-    if preserve(device):
-        return
-    if not shutil.which('arping'):
-        raise RuntimeError('Installez iputils-arping : verification des conflits IP obligatoire.')
-    # Refuser le recours a une IP statique pour une erreur d'authentification.
-    state = field('GENERAL.STATE', 'device', 'show', device).split()[0]
-    if state not in ('70', '100') and not dhcp_failed:
-        raise RuntimeError('Wi-Fi non authentifie / configuration IP non atteinte. Verifiez le compte avant de choisir une IP.')
+def choose_zone():
     zone_data = json.loads((HERE / 'zones.json').read_text(encoding='utf-8'))
-    zone = choose([(z, z['name']) for z in zone_data], 'Votre zone sur le campus')
-    owned = session is None
-    session = session or Session(device, original)
-    try:
-        if owned:
-            session.prepare()
-        tested = set()
-        for _ in range(10):
-            if not session.changed and preserve(device):
+    print('Choix de la zone et essais IP statiques (detection de conflit par NetworkManager).')
+    return choose([(z, z['name'] + ' : ' + candidate_range(z)) for z in zone_data],
+        'Votre zone sur le campus')
+
+
+def choose_ip(zone, tested=()):
+    gateway = ipaddress.IPv4Address(zone['gateway'])
+    network = ipaddress.IPv4Network((gateway, zone['cidr']), strict=False)
+    first, last = zone['active_octet3_range']
+    low, high = zone['active_octet4_range']
+    prefix = '.'.join(zone['gateway'].split('.')[:2])
+    candidates = [f'{prefix}.{third}.{fourth}' for third in range(first, last + 1)
+                  for fourth in range(low, high + 1)]
+    available = [ip for ip in candidates if ip not in tested]
+    if not available:
+        raise RuntimeError('Aucune autre adresse dans cette zone.')
+    proposed = random.choice(available)
+    print(f'IP proposée : {proposed}')
+    while True:
+        value = input('Ton IPv4 (Entrée = accepter, 0 = annuler) : ').strip() or proposed
+        if value == '0':
+            raise KeyboardInterrupt
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ValueError:
+            print('IPv4 invalide. Saisis une adresse complète, sans masque.')
+            continue
+        if value in tested:
+            print('Adresse déjà essayée. Choisis une autre IP.')
+            continue
+        if (value not in available or address not in network or
+                address in (gateway, network.network_address, network.broadcast_address)):
+            print(f'Adresse hors plage. Utilise {prefix}.[{first}-{last}].[{low}-{high}].')
+            continue
+        return value
+
+
+def repair(session, zone, ip):
+    device = session.device
+    print('Etape 3/3 : connexion Campus avec IP statique et contrôle des conflits.')
+    tested = set()
+    for _ in range(10):
+        if not session.changed and active(device) == session.temporary and preserve(device):
+            return
+        if session.changed and active(device) == session.temporary and connection_state(device) == 'online':
+            input('Connexion retablie. Entree ou Ctrl+C pour terminer la session : ')
+            return
+        if tested:
+            print('Accès Internet non confirmé. Choisis une autre IP ou annule.')
+            ip = choose_ip(zone, tested)
+        tested.add(ip)
+        print('Essai IP :', ip)
+        session.apply(ip, zone)
+        for _ in range(5):
+            time.sleep(2)
+            if active(device) == session.temporary and connection_state(device) == 'online':
+                print('Connexion retablie. Gardez ce terminal ouvert pour cette session.')
+                input('Entree ou Ctrl+C pour quitter et revenir au profil précédent : ')
                 return
-            if session.changed and connection_state(device) == 'online':
-                input('Connexion retablie. Entree ou Ctrl+C pour terminer la session : ')
-                return
-            prefix = zone['gateway'].split('.')[:2]
-            while True:
-                ip = '.'.join(prefix + [str(random.randint(*zone['active_octet3_range'])),
-                                       str(random.randint(*zone['active_octet4_range']))])
-                if ip not in tested:
-                    tested.add(ip)
-                    break
-            if ipaddress.ip_address(ip) not in ipaddress.ip_network(f"{zone['gateway']}/{zone['cidr']}", strict=False):
-                raise RuntimeError('Plage IP incompatible avec la passerelle.')
-            # iputils arping -D : 0 = aucune reponse, 1 = conflit, >1 = erreur.
-            probe = command(['sudo', 'arping', '-D', '-I', device, '-c', '2', '-w', '3', ip], check=False)
-            if probe.returncode == 1:
-                print('Adresse occupee, autre candidate...')
-                continue
-            if probe.returncode:
-                raise RuntimeError('Verification ARP impossible ; aucune IP appliquee.')
-            print('Essai IP :', ip)
-            session.apply(ip, zone)
-            for _ in range(5):
-                time.sleep(2)
-                if connection_state(device) == 'online':
-                    print('Connexion retablie. Gardez ce terminal ouvert pour cette session.')
-                    input('Entree ou Ctrl+C pour quitter et restaurer DHCP/DNS : ')
-                    return
-        print('Aucune connexion valide apres 10 essais. Retour en automatique.')
-    finally:
-        if owned:
-            finish_session(session)
+    print('Aucune connexion valide apres 10 essais. Fin de la session.')
 
 
 def finish_session(session):
@@ -291,7 +375,7 @@ def finish_session(session):
             signal.signal(sig, handler)
 
 
-def main():
+def main(diagnostic=False, static=False):
     if sys.platform != 'linux':
         raise RuntimeError('Cet assistant necessite Linux avec NetworkManager.')
     for binary in ('nmcli', 'ip'):
@@ -300,7 +384,27 @@ def main():
     if field('RUNNING', 'general') != 'running':
         raise RuntimeError('NetworkManager doit etre actif.')
     device = wifi_device()
-    if preserve(device):
+    current = active(device)
+    current_ssid = (field('802-11-wireless.ssid', 'connection', 'show', 'uuid', current)
+                    if current else '')
+    if diagnostic:
+        print(f'Interface : {device} ; Wi-Fi actuel : {current_ssid or "aucun"}')
+        for ident, masked in profiles():
+            print('Compte Campus :', masked)
+            try:
+                check_profile(ident)
+            except RuntimeError as exc:
+                print('Profil a corriger :', exc)
+        zones = json.loads((HERE / 'zones.json').read_text(encoding='utf-8'))
+        print('Plages IP statiques disponibles :')
+        for zone in zones:
+            print(f"  {zone['name']} : {candidate_range(zone)} ; "
+                  f"passerelle {zone['gateway']}/{zone['cidr']}")
+        return
+    if not static:
+        static = choose([('auto', 'DHCP puis IP statique si nécessaire'),
+                         ('static', 'IP statique directement, sans DHCP')], 'Mode réseau') == 'static'
+    if not static and current_ssid == SSID and preserve(device):
         return
     available = profiles()
     if not available:
@@ -312,20 +416,30 @@ def main():
     if profile == 'new':
         configure_account()
         return
-    current = active(device)
-    if current and current != profile:
-        if input('Un autre profil est actif. Passer au Campus ? [o/N] ').lower() != 'o':
+    check_profile(profile)
+    zone = None
+    if static:
+        print('Etape 2/3 : choisissez votre zone. L’authentification Wi-Fi reste obligatoire.')
+        zone = choose_zone()
+        ip = choose_ip(zone)
+    if active(device) != current:
+        raise RuntimeError('Le réseau actif a changé. Relancez campuse.')
+    if current and (current != profile or static):
+        if input('Le Wi-Fi actif sera interrompu. Continuer ? [o/N] ').lower() != 'o':
             return
-    if preserve(device):
+    if not static and current == profile and preserve(device):
         return
-    session = Session(device, profile)
+    session = Session(device, profile, previous=current)
     try:
         session.prepare()
-        if session.try_dhcp():
+        if not static and session.try_dhcp():
             input('Connexion conservee. Gardez ce terminal ouvert. '
-                  'Entree ou Ctrl+C pour terminer et restaurer DHCP/DNS : ')
+                  'Entree ou Ctrl+C pour terminer et revenir au profil précédent : ')
             return
-        repair(device, profile, dhcp_failed=True, session=session)
+        if not static:
+            zone = choose_zone()
+            ip = choose_ip(zone)
+        repair(session, zone, ip)
     finally:
         finish_session(session)
 
@@ -336,13 +450,15 @@ def interrupted(signum, frame):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ('--diagnostic', '--statique')):
+            raise RuntimeError('Usage : campuse [--diagnostic | --statique]')
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupted)
         lockdir = Path.home() / '.cache' / 'campuse'
         lockdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (lockdir / 'session.lock').open('w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            main()
+            main(diagnostic='--diagnostic' in sys.argv, static='--statique' in sys.argv)
     except BlockingIOError:
         print('Une session campuse est deja ouverte.', file=sys.stderr)
         sys.exit(1)

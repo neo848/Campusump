@@ -93,7 +93,7 @@ Ouvrez un terminal et exécutez ces commandes sur Kali, Ubuntu, Debian ou Mint :
 
 ```sh
 sudo apt update
-sudo apt install python3 python3-dbus python3-distro network-manager iproute2 iputils-arping wget
+sudo apt install python3 python3-dbus python3-distro network-manager iproute2 wget
 ```
 
 Entrez votre mot de passe Linux si demandé ; il est normal qu'aucun caractère ne s'affiche.
@@ -168,6 +168,20 @@ Cette commande utilise les fichiers du dépôt ; `campuse` utilise la copie inst
 dans votre dossier personnel. Après une mise à jour des sources, relancez l'installateur
 pour actualiser cette copie. Utilisez une seule session à la fois.
 
+### Choisir le mode réseau au démarrage
+
+Dans `campuse`, choisissez **1** pour essayer DHCP en premier ou **2** pour passer
+directement au mode statique. Le raccourci `campuse --statique` ouvre directement
+le choix du compte. Choisissez la zone. Saisissez une IPv4 de cette plage
+ou appuyez sur **Entrée** pour accepter la proposition. **0** annule.
+En mode statique direct, confirmez ensuite avec **o** pour quitter le Wi-Fi actif.
+Après un échec DHCP, le même choix d’adresse est proposé. Chaque nouvel essai
+demande votre choix.
+L’association Wi-Fi et l’authentification restent obligatoires.
+
+Si le profil TTLS/PAP et le certificat sont déjà présents, utilisez le compte enregistré.
+Pour créer ou remplacer le profil, `campuse` appelle lui-même l’utilitaire Enterprise.
+
 ### 6. Choisir l'interface et le compte
 
 Si plusieurs cartes Wi-Fi sont disponibles, saisissez le numéro de celle à utiliser,
@@ -175,8 +189,9 @@ puis **Entrée**. Avec une seule carte, la sélection est automatique.
 
 Le programme vérifie d'abord la connexion sur cette interface :
 
-- **`Connexion operationnelle : aucun changement.`** : le test réseau a réussi.
-  Le programme se termine normalement ; aucun compte ni aucune zone n'est à choisir.
+- **`Connexion operationnelle : aucun changement.`** : le test réseau a réussi sur
+  Campus Connecte. Le programme se termine normalement ; aucun compte ni aucune zone
+  n'est à choisir. Si un autre Wi-Fi est actif, le programme propose de passer au Campus.
 - **`IP valide, Internet non confirme. Conserver ? [O/n]`** : une adresse IP existe,
   mais le test n'a pas confirmé l'accès. **Entrée** conserve la connexion ; **`n`**
   autorise la suite des essais. Un filtrage ou un portail peut expliquer ce résultat.
@@ -215,19 +230,19 @@ DNS automatiques, même si l'adresse précédente était de type `169.254.x.x` (
 | Activation Wi-Fi et DHCP | Jusqu'à **90 secondes** pour l'association, l'authentification et la configuration IP ; le délai propre au DHCP est de **30 secondes**. Répondez aux éventuelles demandes d'identifiants. |
 | DHCP réussi, ou connexion incertaine que vous choisissez de conserver | L'invite `Connexion conservee. Gardez ce terminal ouvert...` apparaît. L'assistant attend ; vous pouvez utiliser la connexion. |
 | Configuration IP atteinte mais connexion inutilisable | L'assistant propose votre zone sur le campus. Choisissez le numéro correspondant à votre emplacement réel. |
-| Recherche d'IP statique | Il vérifie les conflits avec `arping`, puis essaie au maximum **10 adresses candidates** de la zone. Une adresse occupée est écartée. |
+| Recherche d'IP statique | Il essaie au maximum **10 adresses candidates** de la zone ; NetworkManager vérifie les conflits d'adresse lors de l'activation. |
 | Connexion rétablie après un essai statique | Le message `Connexion retablie...` apparaît. Laissez le terminal ouvert pendant l'utilisation. |
 | Authentification ou activation bloquée avant la configuration IP | L'assistant affiche l'erreur et engage le nettoyage ; il ne force pas une IP statique. |
 
 Les 90 secondes concernent une activation, pas la durée totale du programme : les
 vérifications, les saisies et les essais successifs peuvent prolonger la session.
-`sudo arping` peut demander le mot de passe de votre utilisateur Linux pour vérifier
-les conflits d'adresse. Ce mot de passe est distinct de celui du compte Campus.
-Si la vérification ARP échoue, l'adresse candidate n'est pas appliquée.
+`campuse --diagnostic` vérifie le profil et affiche les plages sans changer de réseau.
+Le certificat CA est ajouté au profil NetworkManager par l'utilitaire de configuration ;
+vous n'avez pas à l'installer séparément dans le magasin système.
 
 **Authentification et DHCP sont deux étapes différentes :** un mauvais compte ou un
 certificat refusé empêche l'accès au réseau. Une IP statique ne résout pas ce problème.
-Le choix d'une zone apparaît seulement lorsque le programme dispose d'indices d'un
+En mode DHCP, le choix d’une zone apparaît seulement lorsque le programme dispose d'indices d'un
 problème de configuration IP après l'authentification.
 
 ### 8. Garder la session ouverte, puis quitter
@@ -238,10 +253,10 @@ la session**, et non confirmer la connexion pour continuer à l'utiliser.
 
 Pour quitter, appuyez sur **Entrée** à l'invite de fin ou utilisez **Ctrl+C**. Si la session
 a modifié la connexion et qu'aucun autre profil n'a été activé entre-temps, l'assistant
-tente de réactiver le profil d'origine avec DHCP et DNS automatiques. Il tente ensuite
+tente de réactiver le profil Wi-Fi qui était actif avant l'essai. Il tente ensuite
 de supprimer sa copie temporaire. Un autre réseau choisi entre-temps reste intact.
 
-Attendez la fin du message `Retour IP DHCP et DNS automatiques...` : la réactivation
+Attendez la fin du message `Retour au profil Wi-Fi precedent...` : la réactivation
 peut prendre jusqu'à **90 secondes** et interrompre temporairement l'accès. La connexion
 réparée par IP statique peut donc être perdue en quittant si DHCP ne fonctionne toujours
 pas. Une erreur de restauration est affichée séparément, sans masquer l'erreur initiale.
@@ -284,7 +299,7 @@ Quittez d'abord l'assistant. Relancez ensuite la commande d'installation corresp
 | `campus: command not found` | La commande s'écrit `campuse`, avec un `e` à la fin. |
 | `campuse: command not found` | Ouvrez un nouveau terminal ou lancez `~/.local/bin/campuse`. |
 | `No module named dbus` ou `distro` | Installez `python3-dbus` et `python3-distro` avec les paquets indiqués plus haut. |
-| `nmcli` ou `arping` introuvable | Installez respectivement `network-manager` ou `iputils-arping`. |
+| `nmcli` introuvable | Installez `network-manager`. |
 | Aucune interface Wi-Fi sous Kali/WSL | WSL ne fournit pas directement la carte Wi-Fi de Windows ; utilisez un environnement Linux avec une carte Wi-Fi accessible. |
 | Compte/certificat refusé | Vérifiez l'identifiant institutionnel, le mot de passe et le profil fourni ; ne forcez pas une IP statique. |
 | `Connexion operationnelle : aucun changement.` puis retour au terminal | C'est le résultat attendu lorsqu'une connexion fonctionne déjà. |

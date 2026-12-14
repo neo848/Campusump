@@ -13,7 +13,7 @@
  * GÉANT Vereniging (Association) is registered with the Chamber of
  * Commerce in Amsterdam with registration number 40535155 and operates
  * in the UK as a branch of GÉANT Vereniging.
- *
+ * 
  * Registered office: Hoekenrode 3, 1102BR Amsterdam, The Netherlands.
  * UK branch address: City House, 126-130 Hills Road, Cambridge CB2 1PQ, UK
  *
@@ -930,7 +930,7 @@ Messages.nm_not_supported = "Cette version de NetworkManager n'est pas " \
 Messages.cert_error = "Fichier certificat non trouvé, cela semble une " \
     "erreur de CAT"
 Messages.unknown_version = "Version inconnue"
-Messages.dbus_error = "Problème de connexion DBus, un sudo pourrait " \
+Messages.dbus_error = "Problème de connexion DBus, un \"sudo\" pourrait " \
     "aider"
 Messages.yes = "Oui"
 Messages.no = "Non"
@@ -1001,5 +1001,4 @@ W5CBHIVqp+/rfUNTv5ALP+T57BUsxkPk9IVeGf0bKhKH85bmKz4OiKQINyMwI5Vg
 1palzAskq4f+GGEWP1x5R8d6174/f6z8H3rfEEVIJnJR
 -----END CERTIFICATE-----
 """
-if __name__ == '__main__':
-    run_installer()
+run_installer()

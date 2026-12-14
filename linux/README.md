@@ -13,7 +13,7 @@ Sur Debian/Ubuntu/Mint/Kali, installer les dependances si elles manquent :
 
 ```sh
 sudo apt update
-sudo apt install python3 python3-dbus python3-distro network-manager iproute2 iputils-arping wget
+sudo apt install python3 python3-dbus python3-distro network-manager iproute2 wget
 ```
 
 Puis, depuis la racine du depot extrait, installer avec votre utilisateur habituel :
@@ -54,6 +54,13 @@ Lancer ensuite, **sans sudo**, dans un nouveau terminal :
 campuse
 ```
 
+Avant tout essai, `campuse --diagnostic` affiche le Wi-Fi actuel, verifie le profil
+TTLS/PAP et son certificat CA, puis liste les plages IP. Cette commande ne change
+aucune connexion. L'utilitaire de configuration fourni installe le certificat CA
+dans le profil NetworkManager ; aucune installation dans le magasin systeme n'est
+necessaire. Si le profil est absent ou invalide, choisir l'option de remplacement
+dans `campuse` avant une nouvelle tentative.
+
 Le nom se termine par un **e** : `campus` n'est pas la commande installee. Si l'alias
 n'est pas disponible, le lanceur peut etre appele directement :
 
@@ -72,10 +79,26 @@ Conserver `zones.json` et l'utilitaire de configuration dans le meme dossier que
 leur copie dans `~/.local/share/campuse`. Relancer `sh INSTALLER.sh` depuis `linux`
 apres une mise a jour pour actualiser cette copie, une fois la session precedente terminee.
 
+### Choisir le mode réseau au démarrage
+
+Dans `campuse`, choisissez **1** pour essayer DHCP en premier ou **2** pour passer
+directement au mode statique. Le raccourci `campuse --statique` ouvre directement
+le choix du compte. Choisissez la zone. Saisissez une IPv4 de cette plage
+ou appuyez sur **Entrée** pour accepter la proposition. **0** annule.
+En mode statique direct, confirmez ensuite avec **o** pour quitter le Wi-Fi actif.
+Après un échec DHCP, le même choix d’adresse est proposé. Chaque nouvel essai
+demande votre choix.
+L’association Wi-Fi et l’authentification restent obligatoires.
+
+Si le profil TTLS/PAP et le certificat sont déjà présents, utilisez le compte enregistré.
+Pour créer ou remplacer le profil, `campuse` appelle lui-même l’utilitaire Enterprise.
+
 ## Fonctionnement prevu, etape par etape
 
 1. Choix de l'interface si plusieurs cartes Wi-Fi sont disponibles.
-2. Test TCP sur l'adresse de cette interface. Une connexion fonctionnelle reste intacte.
+2. Si l'interface est deja connectee a Campus Connecte, test TCP sur son adresse.
+   Une connexion Campus fonctionnelle reste intacte. Si un autre reseau Wi-Fi est
+   actif, l'assistant propose le compte Campus et demande confirmation avant de basculer.
    Une IP valide mais non verifiee est conservee par defaut (portail/filtrage possible).
    `Connexion operationnelle : aucun changement.` suivi d'un retour au terminal est
    donc normal. A l'invite `Conserver ? [O/n]`, Entree conserve et `n` poursuit les essais.
@@ -88,29 +111,28 @@ apres une mise a jour pour actualiser cette copie, une fois la session precedent
    Si l'option de remplacement est choisie dans le menu des comptes, relancer `campuse`
    apres la configuration. A une demande de passage depuis un autre profil actif,
    `o` accepte et Entree annule le changement.
-4. Essai DHCP/DNS automatiques, meme en APIPA : jusqu'a 90 secondes pour l'activation
+4. En mode automatique, essai DHCP/DNS automatiques, meme en APIPA : jusqu'a 90 secondes pour l'activation
    Wi-Fi (association, authentification et configuration IP), avec un delai DHCP de
    30 secondes. En cas d'echec IP apres authentification, choix de la zone,
-   verification ARP des conflits, puis au maximum 10 IP candidates. `sudo arping` peut
-   demander le mot de passe Linux ; NetworkManager utilise ses autorisations habituelles.
+   puis au maximum 10 IP candidates. NetworkManager detecte les adresses en conflit
+   lors de leur activation.
 5. Les essais utilisent un clone temporaire du profil, avec reconnexion possible lors du
    changement d'IP. Garder le terminal ouvert pendant la session reparee.
    Choisir la zone correspondant a l'emplacement reel : FSO Bibliotheque, FSO Solo,
    FSO Master, Qanon/Droit, FSJESO ou ENSAO. Les plages sont definies dans `zones.json`.
-   Une adresse occupee est ecartee ; si le controle ARP est impossible, la candidate
-   n'est pas appliquee. Si aucune connexion n'est obtenue apres les dix candidates,
+   Une adresse occupee fait echouer l'activation. Si aucune connexion n'est obtenue apres les dix candidates,
    l'assistant termine les essais et engage le retour en automatique.
-6. Entree/Ctrl+C restaure DHCP et DNS automatiques puis supprime le clone temporaire.
+6. Entree/Ctrl+C reactive le profil Wi-Fi actif avant l'essai, puis supprime le clone temporaire.
    Si l'utilisateur a change de reseau entre-temps, ce nouveau reseau reste intact.
    La session reste ouverte aussi apres une reussite DHCP. La reconnexion au profil
-   d'origine peut prendre jusqu'a 90 secondes. Une erreur de nettoyage est signalee
+   precedent peut prendre jusqu'a 90 secondes. Une erreur de nettoyage est signalee
    separement pour ne pas masquer l'erreur initiale.
 
 **Pendant une session reparee, Entree a l'invite de fin termine la session.** L'attente
 est volontaire ; laisser le terminal ouvert pour continuer a utiliser la connexion.
-Attendre la fin de `Retour IP DHCP et DNS automatiques...` avant de relancer l'assistant.
-Le retour en automatique peut interrompre l'acces, notamment si une IP statique etait
-necessaire et que DHCP ne fonctionne toujours pas.
+Attendre la fin de `Retour au profil Wi-Fi precedent...` avant de relancer l'assistant.
+Si le profil Campus etait actif avant l'essai, sa reactivation peut interrompre l'acces,
+notamment si DHCP ne fonctionne toujours pas.
 
 Les delais de 90 secondes s'appliquent a chaque activation, pas a toute la session.
 Les controles reseau, les reponses aux invites et les essais d'adresses ajoutent du
@@ -153,6 +175,13 @@ Les tests couvrent les delais d'activation, les conditions de recours a une IP s
 la conservation d'une connexion DHCP jusqu'a la sortie et les erreurs de restauration.
 
 ## Diagnostic apres un echec
+
+Après un échec `ssid-not-found`, si la carte reste déconnectée, l’assistant peut
+proposer une autre borne Campus. Il compare les tentatives de cette activation
+dans le journal de wpa_supplicant avec les bornes 802.1X du cache NetworkManager.
+**o** lance un seul essai supplémentaire avec le même profil temporaire et
+les mêmes réglages IP. **Entrée** décline. Si le journal est inaccessible,
+si aucune autre borne ne convient ou si un profil est redevenu actif, il ne relance rien.
 
 En cas de delai depasse, le programme affiche l'etat et la raison fournis par
 NetworkManager quand ils sont disponibles. Un timeout ne prouve pas un echec DHCP :
